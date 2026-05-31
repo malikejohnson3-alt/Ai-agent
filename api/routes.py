@@ -2345,32 +2345,136 @@ def _merged_session_messages_for_display(session, cli_messages=None) -> list:
     the Agent/CLI store. The frontend computes fork keep-counts against this
     merged display list, so branch/fork must slice the same list rather than
     the sidecar-only ``session.messages`` array.
+
+    Treat the sidecar as the authoritative repaired ordering when both sources
+    exist: preserve it verbatim, then add only non-overlapping CLI rows before
+    the first sidecar timestamp or after the last sidecar timestamp.  Sorting the
+    whole union by timestamp replays older compression-lineage rows into the
+    middle/tail of repaired messaging sidecars and makes repeated user turns
+    appear after reload.
     """
     cli_messages = list(cli_messages or [])
     sidecar_messages = list(getattr(session, "messages", []) or [])
-    if cli_messages:
-        if sidecar_messages and sidecar_messages != cli_messages:
-            if len(sidecar_messages) >= len(cli_messages):
-                return merge_session_messages_append_only(
-                    sidecar_messages,
-                    cli_messages,
-                    truncation_watermark=getattr(session, "truncation_watermark", None),
-                )
-            merged_messages = []
-            seen_message_keys = set()
-            for msg in sorted(list(cli_messages) + list(sidecar_messages), key=lambda m: (
-                float(m.get("timestamp") or 0),
-                str(m.get("role") or ""),
-                str(m.get("content") or ""),
-            )):
-                key = _session_message_merge_key(msg)
-                if key in seen_message_keys:
-                    continue
-                seen_message_keys.add(key)
-                merged_messages.append(msg)
-            return merged_messages
-        return sidecar_messages if len(sidecar_messages) > len(cli_messages) else cli_messages
-    return sidecar_messages
+    if not cli_messages:
+        return sidecar_messages
+    if not sidecar_messages:
+        return cli_messages
+    if sidecar_messages == cli_messages:
+        return sidecar_messages
+
+    sidecar_visible_sequence = [_session_message_visible_key(msg) for msg in sidecar_messages]
+    sidecar_visible_keys = set(sidecar_visible_sequence)
+    sidecar_exact_ids = {}
+    for msg in sidecar_messages:
+        ts = _message_timestamp_as_float(msg)
+        if ts is None:
+            continue
+        exact_key = (_session_message_visible_key(msg), ts)
+        msg_id = str(msg.get("id") or "") if isinstance(msg, dict) else ""
+        sidecar_exact_ids.setdefault(exact_key, set())
+        if msg_id:
+            sidecar_exact_ids[exact_key].add(msg_id)
+    sidecar_exact_keys = set(sidecar_exact_ids)
+    sidecar_ids = {
+        str(msg.get("id") or "")
+        for msg in sidecar_messages
+        if isinstance(msg, dict) and msg.get("id")
+    }
+    sidecar_timestamps = [
+        ts for msg in sidecar_messages
+        if (ts := _message_timestamp_as_float(msg)) is not None
+    ]
+    if not sidecar_timestamps:
+        return merge_session_messages_append_only(
+            sidecar_messages,
+            cli_messages,
+            truncation_watermark=getattr(session, "truncation_watermark", None),
+        )
+    first_sidecar_ts = min(sidecar_timestamps)
+    last_sidecar_ts = max(sidecar_timestamps)
+
+    prefix = []
+    in_window_distinct = []
+    suffix = []
+    seen_ids = set(sidecar_ids)
+    seen_exact_keys = set(sidecar_exact_keys)
+    for msg in cli_messages:
+        key = _session_message_visible_key(msg)
+        msg_id = str(msg.get("id") or "") if isinstance(msg, dict) else ""
+        timestamp = _message_timestamp_as_float(msg)
+        if timestamp is None:
+            continue
+        exact_key = (key, timestamp)
+        if msg_id and msg_id in seen_ids:
+            continue
+        exact_sidecar_ids = sidecar_exact_ids.get(exact_key, set())
+        if exact_key in seen_exact_keys and not (msg_id and exact_sidecar_ids and msg_id not in exact_sidecar_ids):
+            continue
+        if first_sidecar_ts <= timestamp <= last_sidecar_ts and key in sidecar_visible_keys:
+            # Rows inside the sidecar timestamp window that only duplicate the
+            # visible sidecar transcript are mirrors from another store.  Keep a
+            # same-visible row only when it carries a distinct stable ID and is
+            # not an exact timestamp/content mirror; that represents a real extra
+            # message at the same timestamp range.
+            if not (msg_id and msg_id not in sidecar_ids):
+                continue
+        if timestamp < first_sidecar_ts:
+            prefix.append(msg)
+        elif timestamp > last_sidecar_ts:
+            suffix.append(msg)
+        else:
+            in_window_distinct.append(msg)
+        seen_exact_keys.add(exact_key)
+        if msg_id:
+            seen_ids.add(msg_id)
+
+    def _drop_replayed_prefix(rows, replay_sequence):
+        if not rows or not replay_sequence:
+            return rows
+        row_keys = [_session_message_visible_key(row) for row in rows]
+        max_n = min(len(row_keys), len(replay_sequence))
+        for n in range(max_n, 0, -1):
+            if row_keys[:n] == replay_sequence[-n:]:
+                return rows[n:]
+        return rows
+
+    def _drop_replayed_suffix(rows, replay_sequence):
+        if not rows or not replay_sequence:
+            return rows
+        row_keys = [_session_message_visible_key(row) for row in rows]
+        max_n = min(len(row_keys), len(replay_sequence))
+        for n in range(max_n, 0, -1):
+            if row_keys[-n:] == replay_sequence[:n]:
+                return rows[:-n]
+        return rows
+
+    # State/CLI stores may replay an ordered sidecar edge outside the repaired
+    # sidecar timestamp window.  Drop only the proven ordered replay segment,
+    # not every later row with the same visible text; users can legitimately
+    # repeat a prompt word-for-word.
+    prefix = _drop_replayed_suffix(prefix, sidecar_visible_sequence)
+    suffix = _drop_replayed_prefix(suffix, sidecar_visible_sequence)
+
+    def sort_key(m):
+        return (
+            float(m.get("timestamp") or 0),
+            str(m.get("role") or ""),
+            str(m.get("content") or ""),
+        )
+
+    prefix.sort(key=sort_key)
+    suffix.sort(key=sort_key)
+    in_window_distinct.sort(key=sort_key)
+    merged_sidecar = []
+    pending_window = list(in_window_distinct)
+    for sidecar_msg in sidecar_messages:
+        sidecar_ts = _message_timestamp_as_float(sidecar_msg)
+        if sidecar_ts is not None:
+            while pending_window and (_message_timestamp_as_float(pending_window[0]) or 0) <= sidecar_ts:
+                merged_sidecar.append(pending_window.pop(0))
+        merged_sidecar.append(sidecar_msg)
+    merged_sidecar.extend(pending_window)
+    return prefix + merged_sidecar + suffix
 
 
 def _message_summary(messages) -> dict:
@@ -2744,6 +2848,8 @@ from api.models import (
     get_state_db_session_summary,
     merge_session_messages_append_only,
     _session_message_merge_key,
+    _session_message_visible_key,
+    _message_timestamp_as_float,
     _is_empty_partial_activity_message,
     _hide_from_default_sidebar,
     prune_session_from_index,
