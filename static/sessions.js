@@ -589,6 +589,41 @@ async function newSession(flash, options={}){
   }
 }
 
+function _serverLiveSnapshotInflight(snapshot, uploaded){
+  if(!snapshot||typeof snapshot!=='object') return null;
+  const messages=Array.isArray(snapshot.messages)?snapshot.messages.filter(m=>m&&m.role):[];
+  const toolCalls=Array.isArray(snapshot.tool_calls)
+    ? snapshot.tool_calls.filter(tc=>tc&&tc.name).map(tc=>({...tc,_journal_snapshot:true}))
+    : [];
+  if(!messages.length&&!toolCalls.length) return null;
+  const replayAfterSeq=Number(snapshot.last_seq||0);
+  return {
+    messages,
+    uploaded:Array.isArray(uploaded)?[...uploaded]:[],
+    toolCalls,
+    reattach:true,
+    journalSnapshot:true,
+    replayAfterSeq:Number.isFinite(replayAfterSeq)?Math.max(0,replayAfterSeq):0,
+    replayAfterEventId:String(snapshot.last_event_id||''),
+    freshSegment:!!snapshot.fresh_segment,
+  };
+}
+
+function _journalSnapshotToolCallsForMergedMessages(toolCalls, messages){
+  const calls=Array.isArray(toolCalls)?toolCalls:[];
+  const startIdx=Array.isArray(messages)
+    ? messages.findIndex(m=>m&&m._journal_snapshot&&m._live)
+    : -1;
+  return calls.map(tc=>{
+    const copy={...tc,_journal_snapshot:true};
+    const idx=Number(copy.assistant_msg_idx);
+    if(startIdx>=0&&Number.isInteger(idx)&&idx>=0){
+      copy.assistant_msg_idx=startIdx+idx;
+    }
+    return copy;
+  });
+}
+
 async function loadSession(sid){
   const opts = arguments[1] || {};
   if(!opts.skipLineageResolve && typeof _resolveSessionIdFromSidebarLineage==='function'){
@@ -711,6 +746,21 @@ async function loadSession(sid){
   _setActiveSessionUrl(S.session.session_id);
 
   const activeStreamId=S.session.active_stream_id||null;
+  const hasServerLiveReplay=!!(
+    activeStreamId &&
+    S.session.runtime_journal &&
+    Number(S.session.runtime_journal.last_seq||0)>0
+  );
+  if(hasServerLiveReplay&&INFLIGHT[sid]){
+    delete INFLIGHT[sid];
+    if(typeof clearInflightState==='function') clearInflightState(sid);
+  }
+  const serverLiveSnapshot=hasServerLiveReplay
+    ? _serverLiveSnapshotInflight(S.session.runtime_journal_snapshot, S.session.pending_attachments||[])
+    : null;
+  if(serverLiveSnapshot){
+    INFLIGHT[sid]=serverLiveSnapshot;
+  }
   // If the server says the session is idle, discard any browser-side inflight
   // cache left behind by a crashed/restarted stream. Otherwise the UI can keep
   // showing a permanent thinking/running state even though active_streams=0.
@@ -736,7 +786,7 @@ async function loadSession(sid){
   // then merge the local INFLIGHT live tail. INFLIGHT is a recovery tail, not a
   // complete transcript; treating it as the full source makes long sessions look
   // like they lost history after switching away and back.
-  if(!INFLIGHT[sid]&&activeStreamId&&typeof loadInflightState==='function'){
+  if(!hasServerLiveReplay&&!INFLIGHT[sid]&&activeStreamId&&typeof loadInflightState==='function'){
     const stored=loadInflightState(sid, activeStreamId);
     if(stored){
       INFLIGHT[sid]={
@@ -757,8 +807,10 @@ async function loadSession(sid){
     } catch(e) {
       S.messages=inflightMessages;
     }
-    S.messages=_mergeInflightTailMessages(S.messages,inflightMessages);
-    S.toolCalls=(INFLIGHT[sid].toolCalls||[]);
+    S.messages=_mergeInflightTailMessages(S.messages,inflightMessages,{preserveAllLive:!!INFLIGHT[sid].journalSnapshot});
+    S.toolCalls=INFLIGHT[sid].journalSnapshot
+      ? _journalSnapshotToolCallsForMergedMessages(INFLIGHT[sid].toolCalls,S.messages)
+      : (INFLIGHT[sid].toolCalls||[]);
     if(_mergePendingSessionMessage(S.session,S.messages)){
       INFLIGHT[sid].messages=S.messages;
     }
@@ -772,9 +824,11 @@ async function loadSession(sid){
     if(!restoredLiveTurn){
       appendThinking();
       clearLiveToolCards();
-      if(typeof placeLiveToolCardsHost==='function') placeLiveToolCardsHost();
-      for(const tc of (S.toolCalls||[])){
-        if(tc&&tc.name) appendLiveToolCard(tc);
+      if(!INFLIGHT[sid].journalSnapshot){
+        if(typeof placeLiveToolCardsHost==='function') placeLiveToolCardsHost();
+        for(const tc of (S.toolCalls||[])){
+          if(tc&&tc.name) appendLiveToolCard(tc);
+        }
       }
     }
     loadDir('.');
@@ -785,7 +839,15 @@ async function loadSession(sid){
     if(INFLIGHT[sid].reattach&&activeStreamId&&typeof attachLiveStream==='function'){
       INFLIGHT[sid].reattach=false;
       if (_loadingSessionId !== sid) return;
-      attachLiveStream(sid, activeStreamId, S.session.pending_attachments||[], {reconnecting:true});
+      const inflightState=INFLIGHT[sid]||{};
+      const reattachOptions={reconnecting:true};
+      if(hasServerLiveReplay||inflightState.journalSnapshot){
+        reattachOptions.replayFromJournal=true;
+        if(inflightState.replayAfterSeq) reattachOptions.replayAfterSeq=inflightState.replayAfterSeq;
+        if(inflightState.replayAfterEventId) reattachOptions.replayAfterEventId=inflightState.replayAfterEventId;
+        if(inflightState.freshSegment) reattachOptions.freshSegment=true;
+      }
+      attachLiveStream(sid, activeStreamId, S.session.pending_attachments||[], reattachOptions);
     }
   }else{
     // Phase 2b: Idle session — load full messages lazily for rendering.
@@ -856,7 +918,7 @@ async function loadSession(sid){
       startApprovalPolling(sid);
       if(typeof startClarifyPolling==='function') startClarifyPolling(sid);
       if(typeof _fetchYoloState==='function') _fetchYoloState(sid);
-      if(typeof attachLiveStream==='function') attachLiveStream(sid, activeStreamId, S.session.pending_attachments||[], {reconnecting:true});
+      if(typeof attachLiveStream==='function') attachLiveStream(sid, activeStreamId, S.session.pending_attachments||[], {reconnecting:true,replayFromJournal:hasServerLiveReplay});
       else if(typeof watchInflightSession==='function') watchInflightSession(sid, activeStreamId);
     }else{
       S.busy=false;
@@ -1488,7 +1550,7 @@ function _sameTranscriptMessage(a,b){
   return false;
 }
 
-function _mergeInflightTailMessages(baseMessages, inflightMessages){
+function _mergeInflightTailMessages(baseMessages, inflightMessages, options={}){
   const base=Array.isArray(baseMessages)?baseMessages:[];
   const inflight=Array.isArray(inflightMessages)?inflightMessages:[];
   let liveIdx=-1;
@@ -1496,8 +1558,11 @@ function _mergeInflightTailMessages(baseMessages, inflightMessages){
     if(inflight[i]&&inflight[i]._live){liveIdx=i;break;}
   }
   if(liveIdx<0) return base;
-  let start=liveIdx;
-  if(liveIdx>0&&inflight[liveIdx-1]&&inflight[liveIdx-1].role==='user') start=liveIdx-1;
+  let start=options&&options.preserveAllLive
+    ? inflight.findIndex(m=>m&&m._live)
+    : liveIdx;
+  if(start<0) start=liveIdx;
+  if(start>0&&inflight[start-1]&&inflight[start-1].role==='user') start=start-1;
   const tail=inflight.slice(start).filter(m=>m&&m.role);
   const merged=[...base];
   for(const msg of tail){

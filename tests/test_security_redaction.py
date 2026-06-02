@@ -304,6 +304,31 @@ def test_redact_session_data_todo_state_sidecar():
     assert result["todo_state"]["todos"][0]["status"] == "pending"
 
 
+def test_redact_session_data_runtime_journal_snapshot():
+    """redact_session_data masks credentials in live journal snapshots."""
+    from api.helpers import redact_session_data
+
+    session = {
+        "session_id": "abc123",
+        "runtime_journal_snapshot": {
+            "messages": [
+                {"role": "assistant", "content": f"token: {_FAKE_GITHUB_PAT}"},
+            ],
+            "tool_calls": [
+                {
+                    "name": "terminal",
+                    "args": {"command": f"export OPENAI_API_KEY={_FAKE_SK_KEY}"},
+                    "snippet": f"used {_FAKE_HF_TOKEN}",
+                },
+            ],
+        },
+    }
+
+    result = redact_session_data(session)
+    dump = json.dumps(result)
+    _assert_no_plaintext_credentials(dump, "runtime_journal_snapshot redaction")
+
+
 def test_redact_session_data_multiple_cred_types():
     """redact_session_data handles sk-, ghp_, hf_, and AKIA keys."""
     from api.helpers import redact_session_data

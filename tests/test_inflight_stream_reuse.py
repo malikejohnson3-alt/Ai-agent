@@ -99,7 +99,9 @@ def test_load_session_reattach_path_uses_attach_live_stream_for_running_sessions
     assert active_pos != -1
     assert reattach_pos != -1
     assert active_pos < reattach_pos
-    assert "{reconnecting:true}" in body[reattach_pos : reattach_pos + 200]
+    setup_block = body[max(0, reattach_pos - 500) : reattach_pos + 200]
+    assert "const reattachOptions={reconnecting:true};" in setup_block
+    assert "attachLiveStream(sid, activeStreamId, S.session.pending_attachments||[], reattachOptions)" in setup_block
 
 
 def test_close_live_stream_marks_inflight_for_reattach_on_return():

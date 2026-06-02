@@ -1165,6 +1165,28 @@ def _attachment_name(att) -> str:
     return str(att or '').strip()
 
 
+def _display_attachment(att):
+    name = _attachment_name(att)
+    if not name:
+        return None
+    if not isinstance(att, dict):
+        return name
+    display = {'name': name}
+    path = str(att.get('path') or '').strip()
+    if path:
+        display['path'] = path
+    mime = str(att.get('mime') or '').strip()
+    if mime:
+        display['mime'] = mime
+    size = att.get('size')
+    if isinstance(size, int):
+        display['size'] = size
+    is_image = att.get('is_image')
+    if isinstance(is_image, bool):
+        display['is_image'] = is_image
+    return display
+
+
 _IMAGE_MAGIC: dict[bytes | None, frozenset[str]] = {
     b'\x89PNG\r\n\x1a\n': frozenset({'image/png'}),
     b'\xff\xd8\xff': frozenset({'image/jpeg'}),
@@ -5883,11 +5905,13 @@ def _run_agent_streaming(
                 s.pending_user_message = None
                 s.pending_attachments = []
                 s.pending_started_at = None
-                # Tag the matching user message with attachment filenames for display on reload
+                # Tag the matching user message with attachment metadata for display on reload
                 # Only tag a user message whose content relates to this turn's text
                 # (msg_text is the full message including the [Attached files: ...] suffix)
                 if attachments:
-                    display_attachments = [_attachment_name(a) for a in attachments if _attachment_name(a)]
+                    display_attachments = [
+                        item for item in (_display_attachment(a) for a in attachments) if item
+                    ]
                     for m in reversed(s.messages):
                         if m.get('role') == 'user':
                             content = str(m.get('content', ''))
