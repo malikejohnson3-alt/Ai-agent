@@ -4778,6 +4778,27 @@ def _run_agent_streaming(
                 _session_db = SessionDB(db_path=_state_db_path)
             except Exception as _db_err:
                 print(f"[webui] WARNING: SessionDB init failed — session_search will be unavailable: {_db_err}", flush=True)
+            # Profile provider enrichment: when provider_context is empty the
+            # module-level cfg in resolve_model_provider falls back to the
+            # global active_provider, ignoring the profile's model.provider.
+            # Read the profile's config.yaml (already resolved above) and
+            # inject its provider so model_with_provider_context produces the
+            # correct @provider:model hint for cross-provider routing.
+            if not provider_context and _profile_home:
+                try:
+                    import yaml as _yaml_pp
+                    _pp_cfg_path = Path(_profile_home) / "config.yaml"
+                    if _pp_cfg_path.is_file():
+                        _pp_cfg = _yaml_pp.safe_load(
+                            _pp_cfg_path.read_text(encoding="utf-8")
+                        ) or {}
+                        if isinstance(_pp_cfg, dict):
+                            _pp = (_pp_cfg.get("model", {}).get("provider") or "").strip()
+                            if _pp:
+                                provider_context = _pp.lower()
+                                s.model_provider = provider_context
+                except Exception as _pp_err:
+                    print(f"[webui] DEBUG: profile provider read failed: {_pp_err}", flush=True)
             resolved_model, resolved_provider, resolved_base_url = resolve_model_provider(
                 model_with_provider_context(model, provider_context)
             )
