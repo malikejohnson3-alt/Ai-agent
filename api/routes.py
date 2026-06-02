@@ -10471,6 +10471,27 @@ def _handle_chat_start(handler, body, diag=None):
             if "model_provider" in body
             else getattr(s, "model_provider", None)
         )
+        # Profile provider injection: when no explicit provider was supplied
+        # (neither in the request body nor on the session), consult the
+        # selected profile's config.yaml model.provider so the agent runs
+        # against the profile's configured backend instead of the global
+        # active_provider.  Explicit @provider:model overrides still win
+        # because _resolve_compatible_session_model_state honours them first.
+        if not requested_provider and getattr(s, "profile", None):
+            try:
+                from api.profiles import get_hermes_home_for_profile
+                _profile_home = get_hermes_home_for_profile(s.profile)
+                _profile_cfg_path = os.path.join(str(_profile_home), "config.yaml")
+                if os.path.isfile(_profile_cfg_path):
+                    import yaml
+                    with open(_profile_cfg_path, encoding="utf-8") as _f:
+                        _pcfg = yaml.safe_load(_f) or {}
+                    if isinstance(_pcfg, dict):
+                        requested_provider = (
+                            _pcfg.get("model", {}).get("provider") or ""
+                        ).strip() or None
+            except Exception as _prof_err:
+                print(f"[webui] DEBUG: profile provider read failed for {s.profile!r}: {_prof_err}", flush=True)
         diag.stage("resolve_model_provider") if diag else None
         model, model_provider, normalized_model = _resolve_compatible_session_model_state(
             requested_model,
