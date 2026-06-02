@@ -530,6 +530,7 @@ def _skill_view_from_active_dir(name: str) -> dict:
 # Trivial; many production SSE deployments run 5-15s heartbeats specifically
 # to handle proxies and mobile NAT.
 _SSE_HEARTBEAT_INTERVAL_SECONDS = 5
+_RUN_JOURNAL_FOLLOW_POLL_SECONDS = 0.25
 
 
 def _normalize_messaging_source(raw_source) -> str:
@@ -2819,6 +2820,7 @@ from api.models import (
     _session_message_merge_key,
     _is_empty_partial_activity_message,
     _hide_from_default_sidebar,
+    _truncate_journal_tool_args,
     prune_session_from_index,
     ensure_cron_project,
     is_cron_session,
@@ -4699,7 +4701,7 @@ def handle_get(handler, parsed) -> bool:
                 "tool_calls": _session_tool_calls,
                 "active_stream_id": getattr(s, "active_stream_id", None),
                 "pending_user_message": getattr(s, "pending_user_message", None),
-                "pending_attachments": getattr(s, "pending_attachments", []) if load_messages else [],
+                "pending_attachments": getattr(s, "pending_attachments", []) or [],
                 "pending_started_at": getattr(s, "pending_started_at", None),
                 "context_length": _persisted_cl,
                 "threshold_tokens": _threshold_tokens,
@@ -4715,6 +4717,10 @@ def handle_get(handler, parsed) -> bool:
                         journal,
                         active=bool(getattr(s, "active_stream_id", None)),
                     )
+                    if getattr(s, "active_stream_id", None):
+                        snapshot = _run_journal_live_snapshot(original_stream_id)
+                        if snapshot:
+                            raw["runtime_journal_snapshot"] = snapshot
             # Cold-load: derive the latest settled todo snapshot from the full
             # merged transcript, not the truncated display window. This keeps
             # the Todos panel correct after refresh even when the latest todo
@@ -7803,6 +7809,178 @@ def _parse_run_journal_after_seq(qs: dict, stream_id: str | None = None) -> int 
         return 0
 
 
+def _run_journal_live_snapshot(stream_id: str | None) -> dict | None:
+    """Build the already-visible live turn state from a run journal."""
+    if not stream_id:
+        return None
+    summary = find_run_summary(stream_id)
+    if not summary:
+        return None
+    session_id = str(summary.get("session_id") or "")
+    if not session_id:
+        return None
+    journal = read_run_events(session_id, stream_id)
+    events = [event for event in journal.get("events") or [] if isinstance(event, dict)]
+    if not events:
+        return None
+
+    messages: list[dict] = []
+    tool_calls: list[dict] = []
+    assistant_parts: list[str] = []
+    assistant_started_at: float | None = None
+    current_assistant_idx: int | None = None
+    fresh_segment = False
+    last_seq = int(summary.get("last_seq") or 0)
+    last_event_id = str(summary.get("last_event_id") or "")
+
+    def event_timestamp(created_at: float | None = None) -> int:
+        return int(created_at or time.time())
+
+    def flush_assistant() -> int | None:
+        nonlocal assistant_parts, assistant_started_at, current_assistant_idx
+        content = "".join(assistant_parts)
+        assistant_parts = []
+        if not content.strip():
+            return current_assistant_idx
+        messages.append(
+            {
+                "role": "assistant",
+                "content": content,
+                "timestamp": event_timestamp(assistant_started_at),
+                "_live": True,
+                "_journal_snapshot": True,
+                "_journal_stream_id": stream_id,
+            }
+        )
+        current_assistant_idx = len(messages) - 1
+        assistant_started_at = None
+        return current_assistant_idx
+
+    def ensure_assistant_anchor(created_at: float | None = None) -> int:
+        nonlocal current_assistant_idx
+        idx = flush_assistant()
+        if idx is not None:
+            return idx
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": event_timestamp(created_at),
+                "_live": True,
+                "_journal_snapshot": True,
+                "_journal_stream_id": stream_id,
+            }
+        )
+        current_assistant_idx = len(messages) - 1
+        return current_assistant_idx
+
+    def update_completed_tool(payload: dict):
+        name = str(payload.get("name") or "")
+        tid = str(payload.get("tid") or payload.get("tool_call_id") or payload.get("id") or "")
+        for tool_call in reversed(tool_calls):
+            if tool_call.get("done"):
+                continue
+            if tid and str(tool_call.get("tid") or "") != tid:
+                continue
+            if not tid and name and str(tool_call.get("name") or "") != name:
+                continue
+            tool_call["done"] = True
+            if payload.get("preview"):
+                preview = str(payload.get("preview") or "")
+                tool_call["snippet"] = preview
+                if not tool_call.get("preview"):
+                    tool_call["preview"] = preview
+            if payload.get("duration") is not None:
+                tool_call["duration"] = payload.get("duration")
+            tool_call["is_error"] = bool(payload.get("is_error", False))
+            return
+
+    for event in events:
+        try:
+            seq = int(event.get("seq") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        if seq:
+            last_seq = max(last_seq, seq)
+        if event.get("event_id"):
+            last_event_id = str(event.get("event_id") or "")
+        event_name = str(event.get("event") or event.get("type") or "")
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        created_at = event.get("created_at") if isinstance(event.get("created_at"), (int, float)) else None
+        if event_name == "token":
+            text = str(payload.get("text") or "")
+            if not text:
+                continue
+            fresh_segment = False
+            if not assistant_parts and assistant_started_at is None:
+                assistant_started_at = created_at or time.time()
+            assistant_parts.append(text)
+            continue
+        if event_name == "interim_assistant":
+            if payload.get("already_streamed"):
+                flush_assistant()
+                fresh_segment = True
+                continue
+            text = str(payload.get("text") or "")
+            if not text.strip():
+                continue
+            fresh_segment = True
+            if not assistant_parts and assistant_started_at is None:
+                assistant_started_at = created_at or time.time()
+            if assistant_parts and not "".join(assistant_parts).endswith(("\n", " ")):
+                assistant_parts.append("\n\n")
+            assistant_parts.append(text)
+            flush_assistant()
+            continue
+        if event_name == "tool":
+            name = str(payload.get("name") or "tool")
+            if name == "clarify":
+                continue
+            fresh_segment = True
+            anchor_idx = ensure_assistant_anchor(created_at)
+            preview = str(payload.get("preview") or "")
+            tid = str(
+                payload.get("tid")
+                or payload.get("tool_call_id")
+                or payload.get("id")
+                or f"journal-{seq or len(tool_calls) + 1}"
+            )
+            tool_calls.append(
+                {
+                    "name": name,
+                    "preview": preview,
+                    "snippet": preview,
+                    "tid": tid,
+                    "assistant_msg_idx": anchor_idx,
+                    "args": _truncate_journal_tool_args(payload.get("args") or {}),
+                    "done": False,
+                    "_live": True,
+                    "_journal_snapshot": True,
+                    "_journal_stream_id": stream_id,
+                }
+            )
+            continue
+        if event_name == "tool_complete":
+            update_completed_tool(payload)
+            continue
+        if event_name in {"done", "stream_end", "cancel", "apperror", "error"}:
+            flush_assistant()
+
+    flush_assistant()
+    if not tool_calls and not any(str((m or {}).get("content") or "").strip() for m in messages):
+        return None
+    return {
+        "session_id": session_id,
+        "stream_id": stream_id,
+        "last_seq": last_seq,
+        "last_event_id": last_event_id,
+        "event_count": len(events),
+        "fresh_segment": fresh_segment,
+        "messages": messages,
+        "tool_calls": tool_calls,
+    }
+
+
 def _replay_run_journal(handler, stream_id: str, after_seq: int | None) -> bool:
     summary = find_run_summary(stream_id)
     if not summary:
@@ -7828,6 +8006,55 @@ def _replay_run_journal(handler, stream_id: str, after_seq: int | None) -> bool:
         if stale:
             _sse_with_id(handler, stale["event"], stale["payload"], stale["event_id"])
     return True
+
+
+def _follow_run_journal(handler, stream_id: str, after_seq: int | None) -> bool:
+    """Replay a run journal and keep following it while the worker is active."""
+    summary = find_run_summary(stream_id)
+    if not summary:
+        return False
+    session_id = str(summary.get("session_id") or "")
+    if not session_id:
+        return False
+    cursor = max(0, int(after_seq or 0))
+    last_heartbeat = time.monotonic()
+    while True:
+        journal = read_run_events(session_id, stream_id, after_seq=cursor)
+        terminal = False
+        saw_terminal_entry = False
+        for entry in journal.get("events") or []:
+            try:
+                seq = int(entry.get("seq") or 0)
+            except (TypeError, ValueError):
+                seq = 0
+            if seq and seq <= cursor:
+                continue
+            _sse_with_id(
+                handler,
+                entry.get("event") or entry.get("type") or "message",
+                entry.get("payload"),
+                entry.get("event_id"),
+            )
+            if seq:
+                cursor = max(cursor, seq)
+            if entry.get("terminal"):
+                saw_terminal_entry = True
+            if (entry.get("event") or entry.get("type")) in {"stream_end", "error", "cancel"}:
+                terminal = True
+        if terminal:
+            return True
+        if stream_id not in STREAMS:
+            if not saw_terminal_entry:
+                stale = stale_interrupted_event(session_id, stream_id, after_seq=cursor)
+                if stale:
+                    _sse_with_id(handler, stale["event"], stale["payload"], stale["event_id"])
+            return True
+        now = time.monotonic()
+        if now - last_heartbeat >= _SSE_HEARTBEAT_INTERVAL_SECONDS:
+            handler.wfile.write(b": heartbeat\n\n")
+            handler.wfile.flush()
+            last_heartbeat = now
+        time.sleep(_RUN_JOURNAL_FOLLOW_POLL_SECONDS)
 
 
 def _runner_stream_cursor_from_query(qs: dict) -> str | None:
@@ -7926,6 +8153,33 @@ def _stream_runner_run_events(handler, run_id: str, cursor: str | None = None) -
 def _handle_sse_stream(handler, parsed):
     qs = parse_qs(parsed.query)
     stream_id = qs.get("stream_id", [""])[0]
+    replay_requested = str(qs.get("replay", [""])[0] or "").strip().lower() in {"1", "true", "yes", "on"}
+    if replay_requested:
+        try:
+            journal_available = bool(find_run_summary(stream_id)) if stream_id else False
+        except Exception:
+            journal_available = False
+        if journal_available:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            handler.send_header("Cache-Control", "no-cache")
+            handler.send_header("X-Accel-Buffering", "no")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            try:
+                followed = _follow_run_journal(handler, stream_id, _parse_run_journal_after_seq(qs, stream_id))
+                if not followed:
+                    _sse(handler, "error", {"error": "stream not found"})
+            except _CLIENT_DISCONNECT_ERRORS:
+                pass
+            return True
+        if _stream_runner_run_events(handler, stream_id, _runner_stream_cursor_from_query(qs)):
+            return True
+        try:
+            return j(handler, {"error": "stream not found"}, status=404)
+        except _CLIENT_DISCONNECT_ERRORS:
+            pass
+        return True
     stream = STREAMS.get(stream_id)
     if stream is None:
         if _stream_runner_run_events(handler, stream_id, _runner_stream_cursor_from_query(qs)):
@@ -8868,6 +9122,51 @@ def _handle_media(handler, parsed):
     return _serve_file_bytes(handler, target, mime, disposition, "private, max-age=3600", csp=csp)
 
 
+def _message_attachment_path(att) -> Path | None:
+    raw = ""
+    if isinstance(att, dict):
+        raw = str(att.get("path") or "").strip()
+    elif isinstance(att, str) and Path(att).expanduser().is_absolute():
+        raw = att.strip()
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+
+
+def _attached_files_marker_paths(content: str) -> list[str]:
+    match = re.search(r"\n\n\[Attached files: ([^\]]+)\]\s*$", str(content or ""))
+    if not match:
+        return []
+    return [part.strip() for part in match.group(1).split(",") if part.strip()]
+
+
+def _session_references_attachment_path(sid: str, target: Path) -> bool:
+    try:
+        full_session = get_session(sid, metadata_only=False)
+    except Exception:
+        return False
+    candidates = []
+    pending = getattr(full_session, "pending_attachments", None)
+    if isinstance(pending, list):
+        candidates.extend(pending)
+    pending_message = getattr(full_session, "pending_user_message", None)
+    if pending_message:
+        candidates.extend(_attached_files_marker_paths(str(pending_message)))
+    for msg in getattr(full_session, "messages", []) or []:
+        if not isinstance(msg, dict):
+            continue
+        if isinstance(msg.get("attachments"), list):
+            candidates.extend(msg["attachments"])
+        candidates.extend(_attached_files_marker_paths(str(msg.get("content", ""))))
+    for att in candidates:
+        if _message_attachment_path(att) == target:
+            return True
+    return False
+
+
 def _file_raw_target(session, sid: str, rel: str) -> Path | None:
     """Resolve /api/file/raw paths from the workspace or this session's uploads."""
     try:
@@ -8880,14 +9179,32 @@ def _file_raw_target(session, sid: str, rel: str) -> Path | None:
     # Chat uploads now live in a per-session attachment inbox outside the
     # workspace. Keep the public URL stable while scoping fallback lookup to
     # the requesting session's own attachment directory.
+    attachment_target = None
     try:
         from api.upload import _session_attachment_dir
 
         attachment_target = safe_resolve(_session_attachment_dir(sid), rel)
     except Exception:
-        return None
-    if attachment_target.exists() and attachment_target.is_file():
+        attachment_target = None
+    if attachment_target and attachment_target.exists() and attachment_target.is_file():
         return attachment_target
+
+    try:
+        from api.upload import _attachment_root
+
+        requested = Path(rel).expanduser()
+        if requested.is_absolute():
+            resolved = requested.resolve()
+            root = _attachment_root()
+            if (
+                resolved.is_relative_to(root)
+                and resolved.exists()
+                and resolved.is_file()
+                and _session_references_attachment_path(sid, resolved)
+            ):
+                return resolved
+    except Exception:
+        return None
     return None
 
 

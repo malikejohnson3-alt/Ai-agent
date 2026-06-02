@@ -541,6 +541,8 @@ def test_chat_start_persists_pending_turn_metadata_for_reload_recovery(cleanup_t
     assert 's.pending_attachments = attachments' in routes_src
     assert '"active_stream_id": getattr(s, "active_stream_id", None)' in routes_src
     assert '"pending_user_message": getattr(s, "pending_user_message", None)' in routes_src
+    assert '"pending_attachments": getattr(s, "pending_attachments", []) or []' in routes_src
+    assert '"pending_attachments": getattr(s, "pending_attachments", []) if load_messages else []' not in routes_src
 
 
 def test_reload_path_restores_pending_message_and_reattaches_live_stream(cleanup_test_sessions):
@@ -605,7 +607,9 @@ def test_inflight_session_state_tracks_live_tool_cards_per_session(cleanup_test_
 
     assert "INFLIGHT[activeSid].toolCalls.push(tc);" in messages_src, \
         "tool SSE handler must persist live tool calls onto the in-flight session"
-    assert "S.toolCalls=(INFLIGHT[sid].toolCalls||[]);" in sessions_src, \
+    assert "S.toolCalls=INFLIGHT[sid].journalSnapshot" in sessions_src, \
+        "loadSession() must branch snapshot tool-call restore before the normal in-flight path"
+    assert ": (INFLIGHT[sid].toolCalls||[]);" in sessions_src, \
         "loadSession() must restore live tool calls from the in-flight session state"
 
 
@@ -638,7 +642,7 @@ def test_loadSession_inflight_merges_tail_with_persisted_transcript(cleanup_test
     assert "await _ensureMessagesLoaded(sid);" in inflight_block, (
         "returning to an active stream should load the persisted transcript before adding the live tail"
     )
-    assert "_mergeInflightTailMessages(S.messages,inflightMessages)" in inflight_block, (
+    assert "_mergeInflightTailMessages(S.messages,inflightMessages" in inflight_block, (
         "INFLIGHT messages should be merged as a tail, not replace the full transcript"
     )
     assert "function _mergeInflightTailMessages" in src, (

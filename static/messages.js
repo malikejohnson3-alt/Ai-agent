@@ -454,8 +454,15 @@ async function send(){
   // setComposerStatus('') is only called in setBusy(false), not setBusy(true).
   setComposerStatus('');
 
-  const uploadedNames=uploaded.map(u=>u.name||u);
-  const uploadedPaths=uploaded.map(u=>u&&u.path?u.path:(u&&u.name?u.name:(u&&u.filename?u.filename:u)));
+  const uploadedAttachments=uploaded.map(u=>{
+    if(u&&typeof u==='object'){
+      const name=u.name||u.filename||(u.path?String(u.path).split('/').pop():'');
+      return {...u,name};
+    }
+    return u;
+  });
+  const uploadedNames=uploadedAttachments.map(u=>u&&typeof u==='object'?(u.name||u.filename||u.path||''):u);
+  const uploadedPaths=uploadedAttachments.map(u=>u&&typeof u==='object'&&u.path?u.path:(u&&typeof u==='object'?(u.name||u.filename||''):u));
   let msgText=text;
   if(uploaded.length&&!msgText)msgText=`I've uploaded ${uploaded.length} file(s): ${uploadedPaths.join(', ')}`;
   else if(uploaded.length)msgText=`${text}\n\n[Attached files: ${uploadedPaths.join(', ')}]`;
@@ -465,7 +472,7 @@ async function send(){
   // Clear persisted composer draft since message was sent.
   if (activeSid && typeof _clearComposerDraft === 'function') _clearComposerDraft(activeSid);
   const displayText=text||(uploaded.length?`Uploaded: ${uploadedNames.join(', ')}`:'(file upload)');
-  const userMsg={role:'user',content:displayText,attachments:uploaded.length?uploadedNames:undefined,_ts:Date.now()/1000};
+  const userMsg={role:'user',content:displayText,attachments:uploaded.length?uploadedAttachments:undefined,_ts:Date.now()/1000};
   S.toolCalls=[];  // clear tool calls from previous turn
   clearLiveToolCards();  // clear any leftover live cards from last turn
   let optimisticMessages;
@@ -479,9 +486,9 @@ async function send(){
       }
     });
     optimisticMessages=[...S.messages];
-    INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
+    INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedAttachments,toolCalls:[]};
     if(typeof saveInflightState==='function'){
-      saveInflightState(activeSid,{streamId:null,messages:INFLIGHT[activeSid].messages,uploaded:uploadedNames,toolCalls:[]});
+      saveInflightState(activeSid,{streamId:null,messages:INFLIGHT[activeSid].messages,uploaded:uploadedAttachments,toolCalls:[]});
     }
     _runOptionalPreStartUiStep('renderSessionListFromCache.initial', ()=>{
       if(typeof renderSessionListFromCache==='function') renderSessionListFromCache();
@@ -527,7 +534,7 @@ async function send(){
     try{console.warn('[webui] pre-start optimistic UI failed; continuing to /api/chat/start', message);}catch(_){ }
     if(!S.messages.includes(userMsg)) S.messages.push(userMsg);
     optimisticMessages=[...S.messages];
-    INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
+    INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedAttachments,toolCalls:[]};
     try{setBusy(true);}catch(_){S.busy=true;}
     S.activeStreamId=null;
   }
@@ -543,7 +550,7 @@ async function send(){
       model:_modelState.model,workspace:S.session.workspace,
       model_provider:_modelState.model_provider,
       profile:S.activeProfile||S.session.profile||'default',
-      attachments:uploaded.length?uploaded:undefined
+      attachments:uploaded.length?uploadedAttachments:undefined
     })});
 
     if(startData.title) applySessionTitleUpdate(activeSid, startData.title, {provisionalText:displayText.slice(0,64), rememberProvisional:true});
@@ -580,12 +587,12 @@ async function send(){
       upsertActiveSessionForLocalTurn({title:S.session&&S.session.title||displayText.slice(0,64),messageCount:S.messages.length,timestampMs:Date.now()});
     }
     if(!INFLIGHT[activeSid]){
-      INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
+      INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedAttachments,toolCalls:[]};
     }
     const currentInflight=INFLIGHT[activeSid];
     markInflight(activeSid, streamId);
     if(typeof saveInflightState==='function'){
-      saveInflightState(activeSid,{streamId,messages:currentInflight.messages||optimisticMessages,uploaded:uploadedNames,toolCalls:currentInflight.toolCalls||[]});
+      saveInflightState(activeSid,{streamId,messages:currentInflight.messages||optimisticMessages,uploaded:uploadedAttachments,toolCalls:currentInflight.toolCalls||[]});
     }
     // Refresh session list so background streaming indicators appear immediately for the
     // session that was just started and any others that may already be running.
@@ -629,7 +636,7 @@ async function send(){
   }
 
   // Open SSE stream and render tokens live
-  attachLiveStream(activeSid, streamId, uploadedNames);
+  attachLiveStream(activeSid, streamId, uploadedAttachments);
 
   }finally{ _sendInProgress=false; _sendInProgressSid=null; }
 }
@@ -668,6 +675,11 @@ function closeOtherLiveStreams(activeSid){
 function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   if(!activeSid||!streamId) return;
   const reconnecting=!!options.reconnecting;
+  const replayFromJournal=!!options.replayFromJournal;
+  const replayAfterSeq=Number(options.replayAfterSeq||0);
+  const replayAfterEventId=String(options.replayAfterEventId||'');
+  const hasJournalSnapshotCursor=Number.isFinite(replayAfterSeq)&&replayAfterSeq>0;
+  const startFreshSegment=!!options.freshSegment;
   if(!INFLIGHT[activeSid]) INFLIGHT[activeSid]={messages:[...S.messages],uploaded:[...uploaded],toolCalls:[]};
   else {
     if(uploaded.length) INFLIGHT[activeSid].uploaded=[...uploaded];
@@ -691,7 +703,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // progress made before the session switch. Without this the closure starts
   // empty and tokens arriving on the new SSE connection append to nothing —
   // the already-rendered content vanishes.
-  const _lastLiveAssistant = reconnecting
+  const _lastLiveAssistant = reconnecting&&(!replayFromJournal||hasJournalSnapshotCursor)
     ? INFLIGHT[activeSid]?.messages?.findLast?.(m => m.role === 'assistant' && m._live)
     : null;
   let assistantText = _lastLiveAssistant ? (_lastLiveAssistant.content || '') : '';
@@ -702,8 +714,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   let _pendingGoalContinuation=null;
   let assistantRow=null;
   let assistantBody=null;
-  let segmentStart=0;      // char offset in assistantText where current segment begins
-  let _freshSegment=false; // true after a tool call — forces a new DOM segment
+  let segmentStart=startFreshSegment?assistantText.length:0;      // char offset in assistantText where current segment begins
+  let _freshSegment=startFreshSegment; // true after a tool call — forces a new DOM segment
   // streaming-markdown state: incremental DOM-building parser per segment
   let _smdParser=null;     // current smd parser instance (null until first content)
   let _smdWrittenLen=0;    // how many chars of displayText have been fed to smd parser
@@ -711,7 +723,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   let _streamingKatexTimer=null; // throttles live KaTeX scans while smd writes deltas
   // On reconnect, the assistantBody already has partial smd-rendered content.
   // We clear it on first new token and restart the parser from the reconnect point.
-  let _smdReconnect=reconnecting;
+  let _smdReconnect=reconnecting&&(!replayFromJournal||hasJournalSnapshotCursor);
   // Thinking tag patterns for streaming display
   const _thinkPairs=[
     {open:'<think>',close:'</think>'},
@@ -874,7 +886,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // After a tool call _freshSegment=true, so we always create a new segment
       // below the tool card rather than re-attaching to the old one above it.
       if(!_freshSegment){
-        const existing=blocks.querySelector('[data-live-assistant="1"]');
+        const existingSegments=blocks.querySelectorAll('[data-live-assistant="1"]');
+        const existing=existingSegments.length?existingSegments[existingSegments.length-1]:null;
         if(existing){
           assistantRow=existing;
           assistantBody=existing.querySelector('.msg-body');
@@ -916,7 +929,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const st=await api(`/api/chat/stream/status?stream_id=${encodeURIComponent(streamId)}`);
           if(st.active){
             setComposerStatus('Reconnected');
-            _wireSSE(new EventSource(new URL(`api/chat/stream?stream_id=${encodeURIComponent(streamId)}`,document.baseURI||location.href).href,{withCredentials:true}));
+            const params=st.replay_available?_runJournalReplayParams():'';
+            _wireSSE(new EventSource(new URL(`api/chat/stream?stream_id=${encodeURIComponent(streamId)}${params}`,document.baseURI||location.href).href,{withCredentials:true}));
             return;
           }
         }
@@ -972,8 +986,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   let _streamFadeReduceMotionMql=null;
   let _streamFadeReduceMotion=false;
   let _streamFadeReduceMotionOnChange=null;
-  let _lastRunJournalSeq=0;
-  let _lastRunJournalEventId='';
+  let _lastRunJournalSeq=hasJournalSnapshotCursor?Math.max(0,replayAfterSeq):0;
+  let _lastRunJournalEventId=hasJournalSnapshotCursor?replayAfterEventId:'';
   const _STREAM_FADE_MS=200;
   const _STREAM_FADE_MAX_MS=350;
   const _STREAM_FADE_STAGGER_MS=16;
@@ -1512,14 +1526,19 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   function _runJournalReplayAfterSeq(){
     return Math.max(0,_lastRunJournalSeq||0);
   }
-  function _runJournalReplayParams(){
+  function _runJournalReplayParams(options={}){
     // `replay=1` documents frontend intent. The server selects replay when the
     // stream id no longer has a live worker; `after_seq` prevents duplicated
     // journal events after this EventSource has already rendered part of the
     // same run. `after_event_id` keeps that cursor run-aware so a stale cursor
     // from an earlier interrupted stream cannot suppress a newer stream whose
     // sequence numbers started over from 1.
-    return `&replay=1&after_seq=${encodeURIComponent(String(_runJournalReplayAfterSeq()))}&after_event_id=${encodeURIComponent(_lastRunJournalEventId||'')}`;
+    const fromStart=!!(options&&options.fromStart);
+    const explicitAfterSeq=Number(options&&options.afterSeq);
+    const hasExplicitAfterSeq=Number.isFinite(explicitAfterSeq)&&explicitAfterSeq>=0;
+    const afterSeq=hasExplicitAfterSeq?Math.max(0,explicitAfterSeq):(fromStart?0:_runJournalReplayAfterSeq());
+    const afterEventId=hasExplicitAfterSeq?String(options.afterEventId||''):(fromStart?'':(_lastRunJournalEventId||''));
+    return `&replay=1&after_seq=${encodeURIComponent(String(afterSeq))}&after_event_id=${encodeURIComponent(afterEventId)}`;
   }
 
   let _lastRenderMs=0;
@@ -2280,7 +2299,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             const st=await api(`/api/chat/stream/status?stream_id=${encodeURIComponent(streamId)}`);
             if(st.active){
               setComposerStatus('Reconnected');
-              _wireSSE(new EventSource(new URL(`api/chat/stream?stream_id=${encodeURIComponent(streamId)}`,document.baseURI||location.href).href,{withCredentials:true}));
+              const params=st.replay_available?_runJournalReplayParams():'';
+              _wireSSE(new EventSource(new URL(`api/chat/stream?stream_id=${encodeURIComponent(streamId)}${params}`,document.baseURI||location.href).href,{withCredentials:true}));
               return;
             }
             if(st.replay_available){
@@ -2489,11 +2509,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   (async()=>{
     // Reattach path can carry stale stream ids after server restart; preflight
     // status avoids opening a dead SSE URL that will 404 in the console.
-    let replayOnly=false;
+    let replayOnly=replayFromJournal;
     if(reconnecting){
       try{
         const st=await api(`/api/chat/stream/status?stream_id=${encodeURIComponent(streamId)}`);
-        if(!st.active&&st.replay_available){
+        if(st.replay_available){
           replayOnly=true;
         }else if(!st.active){
           _clearOwnerInflightState();
@@ -2512,7 +2532,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         }
       }catch(_){}
     }
-    const replayParams=replayOnly?_runJournalReplayParams():'';
+    const replayOptions=hasJournalSnapshotCursor
+      ? {afterSeq:replayAfterSeq,afterEventId:replayAfterEventId}
+      : {fromStart:replayFromJournal};
+    const replayParams=replayOnly?_runJournalReplayParams(replayOptions):'';
     _wireSSE(new EventSource(new URL(`api/chat/stream?stream_id=${encodeURIComponent(streamId)}${replayParams}`,document.baseURI||location.href).href,{withCredentials:true}));
   })();
 

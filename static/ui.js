@@ -708,6 +708,34 @@ function _mediaKindForName(name=''){
   if(_IMAGE_EXTS.test(clean)) return 'image';
   return '';
 }
+function _attachmentDisplayName(att){
+  const raw=(att&&typeof att==='object')
+    ? (att.name||att.filename||att.path||'')
+    : att;
+  const name=String(raw||'').split('/').pop()||String(raw||'');
+  return name;
+}
+function _attachedFilesMarkerPaths(content){
+  const match=String(content||'').match(/\n\n\[Attached files: ([^\]]+)\]\s*$/);
+  if(!match) return [];
+  return match[1].split(',').map(p=>p.trim()).filter(Boolean);
+}
+function _attachmentPathForUrl(att, content='', displayName=''){
+  if(att&&typeof att==='object'){
+    return String(att.path||att.filename||att.name||'');
+  }
+  const fallback=String(att||'');
+  const markerPaths=_attachedFilesMarkerPaths(content);
+  if(markerPaths.length){
+    const byName=markerPaths.find(p=>(String(p).split('/').pop()||String(p))===displayName);
+    return byName||markerPaths[0]||fallback;
+  }
+  return fallback;
+}
+function _attachmentFileUrl(sessionId, att, content='', displayName=''){
+  const path=_attachmentPathForUrl(att, content, displayName);
+  return 'api/file/raw?session_id='+encodeURIComponent(sessionId||'')+'&path='+encodeURIComponent(path);
+}
 function _mediaSpeedControlsHtml(kind, label){
   const safeLabel=esc(label||kind||'media');
   const current=_getStoredMediaPlaybackRate();
@@ -6747,10 +6775,8 @@ function renderMessages(options){
       // Static regression tests intentionally look for msg-media-img/msg-file-badge near this branch.
       const _attachSid=(S.session&&S.session.session_id)||'';
       filesHtml=`<div class="msg-files">${m.attachments.map(f=>{
-        const fLabel=typeof f==='string'?f:(f&&(f.name||f.filename||f.path))||'';
-        const fname=String(fLabel).split('/').pop()||String(fLabel);
-        // Use api/file/raw which resolves filename relative to the session workspace.
-        const fileUrl='api/file/raw?session_id='+encodeURIComponent(_attachSid)+'&path='+encodeURIComponent(fname);
+        const fname=_attachmentDisplayName(f);
+        const fileUrl=_attachmentFileUrl(_attachSid,f,content,fname);
         return _renderAttachmentHtml(fname,fileUrl);
       }).join('')}</div>`;
     }
@@ -7019,10 +7045,15 @@ function renderMessages(options){
     });
     if(derived.length) S.toolCalls=derived;
   }
-  if(!S.busy){
+  const renderJournalSnapshotTools=!!(S.busy&&Array.isArray(S.toolCalls)&&S.toolCalls.some(tc=>tc&&tc._journal_snapshot));
+  const shouldRenderToolCalls=!S.busy||renderJournalSnapshotTools;
+  if(shouldRenderToolCalls){
+    const renderableToolCalls=renderJournalSnapshotTools
+      ? (S.toolCalls||[]).filter(tc=>tc&&tc._journal_snapshot)
+      : (S.toolCalls||[]);
     inner.querySelectorAll('.tool-call-group:not([data-compression-card]),.tool-card-row:not([data-compression-card]),.agent-activity-thinking:not([data-live-thinking="1"])').forEach(el=>el.remove());
     const byAssistant = {};
-    for(const tc of (S.toolCalls||[])){
+    for(const tc of renderableToolCalls){
       const key = tc.assistant_msg_idx !== undefined ? tc.assistant_msg_idx : -1;
       if(!byAssistant[key]) byAssistant[key] = [];
       byAssistant[key].push(tc);
@@ -7057,7 +7088,7 @@ function renderMessages(options){
         _syncToolCallGroupSummary(group);
         if(anchorRow) anchorInsertAfter.set(anchorRow, group);
       }
-    }else if(S.toolCalls && S.toolCalls.length){
+    }else if(renderableToolCalls.length){
       for(const [key, cards] of Object.entries(byAssistant)){
         const aIdx = parseInt(key);
         let anchorRow=assistantSegments.get(aIdx)||null;
