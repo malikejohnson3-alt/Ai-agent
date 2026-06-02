@@ -3,6 +3,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- New conversations now resync the active provider on the cold-start new-session path: `newSession()` in `static/sessions.js` falls back to `window._activeProvider` (then the previous session's `model_provider`) when the dropdown option has no `data-provider` attribute, the persisted state predates provider tracking, or the dropdown is unhydrated at boot. The follow-up from #2518 now lets `POST /api/session/new` hit the fast path in `_resolve_compatible_session_model_state` whenever a usable default provider exists, so the first + click after server boot is no longer 3-4s slower than subsequent clicks.
+
 ## [v0.51.228] — 2026-06-03 — Release GV (stage-p12 — workspace file-tree drop + large-markdown preview)
 
 ### Fixed
