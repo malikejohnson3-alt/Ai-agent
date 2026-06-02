@@ -70,7 +70,7 @@ def test_list_profiles_api_contains_formatted_skills(monkeypatch, tmp_path):
     ]
 
     monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "default")
-    
+
     # We patch the upstream list_profiles call to return our FakeProfile list
     try:
         import hermes_cli.profiles as cli_p
@@ -126,7 +126,7 @@ def test_platform_disabled_webui(tmp_path):
 def test_skills_stats_cache(tmp_path):
     """Verify that caching works and has short TTL behavior."""
     profiles._SKILLS_STATS_CACHE.clear()
-    
+
     _write_skill(tmp_path, "alpha")
     enabled, compat = profiles._get_profile_skills_stats(tmp_path)
     assert enabled == 1 and compat == 1

@@ -3,6 +3,7 @@ import base64
 from email.message import Message
 import json
 from pathlib import Path
+import queue
 import re
 import urllib.error
 
@@ -201,14 +202,9 @@ def test_gateway_auth_label_i18n_key_exists_for_every_locale():
 
 
 def test_gateway_chat_health_payload_is_documented_as_operator_diagnostic_only():
-    # The Gateway-backed-chat operator docs moved out of the README into
-    # docs/advanced-chat-setup.md during the v0.51.192 README IA pass (it's a
-    # niche self-hosted feature). The contract — that gateway_chat is documented
-    # as an operator-only diagnostic, not a user-facing banner — now lives there.
-    # CHANGELOG keeps its release-note entry. (Contract test moved with content.)
-    advanced = Path("docs/advanced-chat-setup.md").read_text(encoding="utf-8")
+    readme = Path("README.md").read_text(encoding="utf-8")
     changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
-    for text in (advanced, changelog):
+    for text in (readme, changelog):
         assert "gateway_chat" in text
         assert "operator diagnostic" in text
         assert "not currently rendered as a user-facing health banner" in text
@@ -291,6 +287,7 @@ def test_gateway_chat_worker_translates_sse_and_persists_session(tmp_path, monke
     # context is silently dropped on Gateway-routed WebUI chats.
     system_msg = payload["messages"][0]
     assert system_msg["role"] == "system"
+    assert "brief user-visible progress updates" in system_msg["content"]
     assert "Final visible assistant replies" in system_msg["content"]
     assert "Need script" in system_msg["content"]
     # The moved session/delivery context must be present in the system prompt.
@@ -304,7 +301,8 @@ def test_gateway_chat_worker_translates_sse_and_persists_session(tmp_path, monke
     ]
     events = []
     while not subscriber.empty():
-        events.append(subscriber.get_nowait())
+        item = subscriber.get_nowait()
+        events.append(item[:2])
     assert ("tool", {
         "event_type": "tool.started",
         "name": "terminal",
@@ -321,6 +319,62 @@ def test_gateway_chat_worker_translates_sse_and_persists_session(tmp_path, monke
         "is_error": False,
         "tid": "call-1",
     }) in events
+
+
+def test_gateway_chat_worker_queues_journal_event_ids(tmp_path, monkeypatch):
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    monkeypatch.setattr(models, "SESSIONS", OrderedDict())
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            yield b'data: [DONE]\n\n'
+
+    monkeypatch.setenv("HERMES_WEBUI_GATEWAY_BASE_URL", "http://gateway.local")
+    monkeypatch.setattr(gateway_chat.urllib.request, "urlopen", lambda *_args, **_kwargs: FakeResponse())
+
+    s = new_session()
+    stream_id = "stream-gateway-event-id"
+    s.active_stream_id = stream_id
+    s.pending_user_message = "Say hi"
+    s.pending_attachments = []
+    s.pending_started_at = 123
+    s.save()
+    stream = create_stream_channel()
+    subscriber = stream.subscribe()
+    STREAMS[stream_id] = stream
+
+    gateway_chat._run_gateway_chat_streaming(
+        s.session_id,
+        "Say hi",
+        "test-model",
+        str(tmp_path),
+        stream_id,
+        [],
+    )
+
+    items = []
+    while not subscriber.empty():
+        try:
+            item = subscriber.get_nowait()
+        except queue.Empty:
+            break
+        items.append((item[0], item[1], item[2] if len(item) >= 3 else None))
+
+    assert items, "gateway worker should publish live SSE queue items"
+    assert all(len(item) == 3 for item in items), items
+    token_item = next(item for item in items if item[0] == "token")
+    assert token_item[2].startswith(f"{stream_id}:")
+    assert any(item[0] == "stream_end" and item[2] for item in items)
 
 
 def test_gateway_chat_worker_backfills_context_only_turns_into_display(tmp_path, monkeypatch):
@@ -582,7 +636,7 @@ def test_gateway_chat_worker_forwards_image_attachments_as_multimodal_parts(tmp_
 
     content = captured["body"]["messages"][-1]["content"]
     assert captured["body"]["messages"][0]["role"] == "system"
-    assert "Final visible assistant replies" in captured["body"]["messages"][0]["content"]
+    assert "brief user-visible progress updates" in captured["body"]["messages"][0]["content"]
     assert captured["body"]["messages"][1] == {"role": "user", "content": "webui session context"}
     assert content[0] == {"type": "text", "text": "What is in this image?"}
     assert content[1]["type"] == "image_url"

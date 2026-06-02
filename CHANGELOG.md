@@ -3,6 +3,15 @@
 
 ## [Unreleased]
 
+### Fixed
+- Documented that `gateway_chat` health payload fields are operator diagnostic
+  data and are not currently rendered as a user-facing health banner.
+- Restoring a running session now keeps the Live Stream attach path ahead of auxiliary polling and avoids reusing stale `CONNECTING` EventSource objects during explicit reconnects. This prevents the browser from showing an empty Running shell while the backend stream is still emitting events. Active-stream run-journal replay also honors bounded `after_seq`/`max_seq` windows instead of silently skipping historical events, and cursor-only INFLIGHT state is discarded before reattach, so switching away from a running session and back can rebuild the already-streamed prose/tool Worklog instead of showing only the Running shell. The session list optimistic-removal state is also initialized before boot-time rendering so a sidebar refresh error cannot abort active-session restore.
+- Fast session switches no longer leave the previous conversation blank: clicking away clears the pane only as a loading transition, and clicking back before the first switch finishes now cancels the stale no-op path and reloads the original session. Late message fetches from an abandoned switch are also ignored before they can overwrite the active transcript.
+- Long shell commands in expanded Worklog tool rows now keep a short command preview in the L2 title instead of falling back to the generic `Ran command` / `command` label. Full command, args, and output still stay behind the L3 tool-row expansion.
+- Automatic Compression now renders as a live-only, non-interactive status divider: `Compressing context` while compaction runs, then `Context auto-compressed` when the compression finishes. The centered divider is removed from the settled Worklog/Activity so final transcripts do not retain automatic-compression status text.
+- Chat start now rechecks stream ownership while holding the per-session lock, so two near-simultaneous sends for the same session can no longer create a visible short stream plus a hidden long-running ghost stream. This keeps live Worklog, Auto Compression status, and final settle events attached to the same session stream.
+
 ## [v0.51.217] — 2026-06-02 — Release GK (stage-p2f — decode and complete zh-Hant locale strings)
 
 ### Changed

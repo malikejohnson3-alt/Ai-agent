@@ -361,6 +361,9 @@ Health check:
 curl http://127.0.0.1:8787/health
 ```
 
+The `/health` payload may include `gateway_chat` fields for operator diagnostic
+use. These details are not currently rendered as a user-facing health banner.
+
 ---
 
 ## Docker

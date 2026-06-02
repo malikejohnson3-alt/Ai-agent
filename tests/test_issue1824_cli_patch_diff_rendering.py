@@ -109,10 +109,6 @@ def test_rendered_apply_patch_tool_card_html_contains_diff_lines():
         "_cliPatchSnippetFromArgs",
         "_cliToolCardSnippet",
         "_cliToolCardHasDiffSnippet",
-        "_toolArgPreviewValue",
-        "_toolArgPreviewKeyIsHidden",
-        "_formatToolArgPreview",
-        "_toolCardPreviewText",
         # #3336: buildToolCard now wraps diff snippets via these helpers.
         "_snippetLooksLikeDiff",
         "_colorDiffLines",
@@ -125,8 +121,14 @@ def test_rendered_apply_patch_tool_card_html_contains_diff_lines():
         function li(){{return '';}}
         function toolIcon(){{return '';}}
         function _toolDisplayName(tc){{return tc.name||'tool';}}
+        function _toolActionKind(){{return 'write';}}
+        function _toolActionLabelText(tc){{return tc.name||'tool';}}
+        function _toolActionLabel(tc){{return esc(_toolActionLabelText(tc));}}
+        function _toolLineVerb(){{return 'Edited';}}
+        function _toolLineTitle(tc){{return tc.name||'tool';}}
+        function _toolDiffBadgeHtml(){{return '';}}
         const document={{
-          createElement(){{return {{className:'', innerHTML:''}};}}
+          createElement(){{return {{className:'', innerHTML:'', dataset:{{}}}};}}
         }};
         {functions}
 
