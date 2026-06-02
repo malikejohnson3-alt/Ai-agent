@@ -122,7 +122,7 @@ def _session_counts_toward_pin_quota(session) -> bool:
 # (mcp_server.py) can import it without duplicating the visibility model.
 # Re-exported here so existing `_profiles_match(...)` call sites in this
 # module keep resolving without per-call-site refactors.
-from api.profiles import _profiles_match  # noqa: F401, E402  (re-export)
+from api.profiles import _profiles_match, get_active_hermes_home  # noqa: F401, E402  (re-export)
 
 
 def _all_profiles_query_flag(parsed_url) -> bool:
@@ -4187,6 +4187,50 @@ def _handle_shutdown(handler) -> bool:
     return True
 
 
+def _handle_health_restart(handler) -> bool:
+    """Restart the Hermes messaging gateway service."""
+    # 1. Resolve HERMES_HOME for the active profile
+    active_home = get_active_hermes_home()
+
+    # 2. Build the environment dictionary with the correct HERMES_HOME
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(active_home)
+
+    # 3. Resolve the path to the hermes CLI binary
+    hermes_cmd = shutil.which("hermes")
+    if not hermes_cmd:
+        sys_exe = Path(sys.executable)
+        sibling = sys_exe.parent / "hermes"
+        if sibling.exists():
+            hermes_cmd = str(sibling)
+        else:
+            hermes_cmd = "hermes"
+
+    # 4. Run the restart command
+    logger.info("Restarting gateway service via CLI command: %s gateway restart (HERMES_HOME=%s)", hermes_cmd, active_home)
+    try:
+        res = subprocess.run(
+            [hermes_cmd, "gateway", "restart"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10.0
+        )
+        if res.returncode == 0:
+            logger.info("Gateway service restarted successfully: %s", res.stdout)
+            return j(handler, {"ok": True, "message": "Gateway service restarted successfully"})
+        else:
+            logger.error("Gateway service restart failed with code %d: %s", res.returncode, res.stderr)
+            return j(
+                handler,
+                {"ok": False, "error": f"Restart failed: {res.stderr.strip() or res.stdout.strip()}"},
+                status=500
+            )
+    except Exception as exc:
+        logger.exception("Failed to run gateway restart command")
+        return j(handler, {"ok": False, "error": f"Internal error running restart: {type(exc).__name__}: {exc}"}, status=500)
+
+
 def _serve_manifest(handler) -> bool:
     """Serve static/manifest.json with the correct PWA Content-Type.
 
@@ -5622,6 +5666,9 @@ def handle_post(handler, parsed) -> bool:
 
     if parsed.path == "/api/shutdown":
         return _handle_shutdown(handler)
+
+    if parsed.path == "/api/health/restart":
+        return _handle_health_restart(handler)
 
     if parsed.path == "/api/upload":
         return handle_upload(handler)
