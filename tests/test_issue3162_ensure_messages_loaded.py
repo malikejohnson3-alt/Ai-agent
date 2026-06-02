@@ -15,9 +15,8 @@ SESSIONS_JS = (REPO / "static" / "sessions.js").read_text(encoding="utf-8")
 
 def _ensure_messages_loaded_body() -> str:
     start = SESSIONS_JS.index("async function _ensureMessagesLoaded")
-    # Window widened (#3326 added reload-width-hint handling inside this function,
-    # pushing the carry-forward reassignment further down).
-    return SESSIONS_JS[start: start + 2600]
+    end = SESSIONS_JS.index("async function _loadOlderMessages", start)
+    return SESSIONS_JS[start:end]
 
 
 def test_ensure_messages_loaded_declares_msgs_with_let():
@@ -39,4 +38,18 @@ def test_ensure_messages_loaded_reassignment_still_present():
     assert "msgs=window._carryForwardEphemeralTurnFields" in body, (
         "the #3018 carry-forward reassignment of msgs is gone — re-evaluate the let/const "
         "decision in _ensureMessagesLoaded"
+    )
+
+
+def test_ensure_messages_loaded_rejects_stale_session_fetches():
+    """A slow message fetch from a previous session switch must not write S.messages."""
+    body = _ensure_messages_loaded_body()
+    compact = body.replace(" ", "")
+    assert "if(!S.session||S.session.session_id!==sid)return;" in compact
+    assert "if(_loadingSessionId&&_loadingSessionId!==sid)return;" in compact
+    stale_guard_pos = compact.find("if(!S.session||S.session.session_id!==sid)return;")
+    write_pos = compact.find("S.messages=msgs;")
+    assert 0 <= stale_guard_pos < write_pos, (
+        "_ensureMessagesLoaded must verify the active sid before mutating "
+        "S.messages; the outer loadSession stale guard runs too late."
     )

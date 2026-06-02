@@ -24,12 +24,10 @@ def test_session_list_disables_browser_scroll_anchoring():
 
 
 def test_polling_payloads_are_deferred_while_user_scrolls_sidebar():
-    render_block = _block("async function renderSessionList", "// ── Gateway session SSE")
     refresh_block = _block("async function _runRenderSessionListRefresh", "async function _drainRenderSessionListQueue")
     apply_block = _block("function _applySessionListPayload", "function _mergeRenderSessionListOptions")
 
     assert "function _isSessionListUserInteracting()" in SESSIONS_JS
-    assert "async function renderSessionList(opts={})" in render_block
     assert "async function _runRenderSessionListRefresh(opts, _gen)" in refresh_block
     assert "const deferWhileInteracting=Boolean(opts&&opts.deferWhileInteracting);" in refresh_block
     assert "if(deferWhileInteracting&&_isSessionListUserInteracting())" in refresh_block
@@ -47,6 +45,9 @@ def test_deferred_payloads_keep_generation_stale_response_guard():
 
     assert "if(!deferWhileInteracting) _pendingSessionListPayload=null;" in refresh_block, (
         "explicit/user-initiated refreshes must clear older deferred background payloads"
+    )
+    assert "if (_gen !== _renderSessionListGen) return" in refresh_block, (
+        "stale API responses must still be discarded before deferral"
     )
     assert "payload.gen!==_renderSessionListGen" in schedule_apply_block, (
         "a deferred polling response must not apply after a newer renderSessionList generation starts"
